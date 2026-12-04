@@ -1,0 +1,95 @@
+name: PX6 train and build
+on:
+  workflow_dispatch:
+    inputs:
+      games:       { description: 'self-play games per shard (10 shards)', default: '3000' }
+      depth:       { description: 'search depth for data generation',      default: '7' }
+      epochs:      { description: 'training epochs',                        default: '12' }
+      match_games: { description: 'games vs PX 5 (gate)',                   default: '100' }
+      match_ms:    { description: 'ms per move in the match vs PX 5',       default: '100' }
+permissions:
+  contents: write
+jobs:
+  gen:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix: { shard: [1,2,3,4,5,6,7,8,9,10] }
+    steps:
+      - uses: actions/checkout@v4
+      - name: build native engine + perft check
+        run: |
+          g++ -O3 -std=c++17 -o px6 px6.cpp
+          test "$(./px6 perft startpos 5)" = "4865609"
+          python3 -m pip install numpy -q && python3 check_net.py ./px6
+      - name: self-play data
+        run: |
+          NET=""; [ -f net/px6.nnue ] && NET="net/px6.nnue"
+          ./px6 gen ${{ inputs.games }} ${{ inputs.depth }} $(( ${{ github.run_id }} % 100000 * 100 + ${{ matrix.shard }} )) data_${{ matrix.shard }}.bin $NET
+      - uses: actions/upload-artifact@v4
+        with:
+          name: data-${{ matrix.shard }}
+          path: data_${{ matrix.shard }}.bin
+          retention-days: 2
+  train:
+    needs: gen
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: data-*
+          path: data
+          merge-multiple: true
+      - name: train
+        run: |
+          python3 -m pip install numpy -q
+          python3 -m pip install torch --index-url https://download.pytorch.org/whl/cpu -q
+          INIT=""; [ -f net/px6.nnue ] && INIT="--init net/px6.nnue"
+          python3 train.py data candidate.nnue --epochs ${{ inputs.epochs }} $INIT
+      - uses: actions/upload-artifact@v4
+        with:
+          name: candidate
+          path: candidate.nnue
+  build:
+    needs: train
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: candidate
+          path: .
+      - uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: '3.1.64'
+      - name: compile to wasm
+        run: |
+          python3 embed.py candidate.nnue net_data.h
+          emcc -O3 -msimd128 -std=c++17 -DPX_EMBED_NET -I. px6.cpp -o px6.wasm --no-entry \
+            -sSTANDALONE_WASM=1 -sINITIAL_MEMORY=67108864 -sSTACK_SIZE=1048576 -sALLOW_MEMORY_GROWTH=0 -sFILESYSTEM=0 \
+            -sEXPORTED_FUNCTIONS=_px_init,_px_io,_px_search,_px_perft,_px_makemove,_px_status,_px_eval
+          ls -l px6.wasm
+          node selftest.js px6.wasm
+      - name: match vs PX 5 (gate)
+        run: |
+          python3 inject.py chesspx.html px6.wasm chesspx_px6.html --extract5 px5.wasm
+          node match.js --a px6.wasm --b px5.wasm --games ${{ inputs.match_games }} --ms ${{ inputs.match_ms }} --out score.txt | tee match.log
+      - name: keep the net only if it is the best so far
+        run: |
+          NEW=$(cat score.txt); OLD=0; [ -f net/score.txt ] && OLD=$(cat net/score.txt)
+          echo "new=$NEW old=$OLD"
+          if python3 -c "import sys; sys.exit(0 if $NEW >= $OLD else 1)"; then
+            mkdir -p net; cp candidate.nnue net/px6.nnue; cp score.txt net/score.txt
+            git config user.name px6-bot; git config user.email px6-bot@users.noreply.github.com
+            git add net; git commit -m "net: score $NEW vs PX5" && git push || true
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chesspx-px6-final
+          path: |
+            chesspx_px6.html
+            px6.wasm
+            candidate.nnue
+            match.log
